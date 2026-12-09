@@ -1,0 +1,104 @@
+name: Build Papion
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python packages
+        run: python -m pip install PySide6 Pillow pyinstaller
+
+      - name: Icons and logo
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          python fetch_icons.py
+          python make_icon.py
+
+      - name: Download cores (sing-box, Xray, wintun)
+        shell: python
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          import io, json, os, urllib.request, zipfile
+          os.makedirs("bin", exist_ok=True)
+
+          def get(url):
+              h = {"User-Agent": "papion-build"}
+              if os.environ.get("GITHUB_TOKEN") and "api.github.com" in url:
+                  h["Authorization"] = "Bearer " + os.environ["GITHUB_TOKEN"]
+              return urllib.request.urlopen(urllib.request.Request(url, headers=h), timeout=120).read()
+
+          def extract(data, want=None):
+              z = zipfile.ZipFile(io.BytesIO(data))
+              for m in z.namelist():
+                  if m.endswith("/"):
+                      continue
+                  name = os.path.basename(m)
+                  if want and name not in want:
+                      continue
+                  with open(os.path.join("bin", name), "wb") as f:
+                      f.write(z.read(m))
+                  print("  ->", name)
+
+          # sing-box: newest stable 1.13.x (new-style DNS config), else newest stable
+          rels = json.loads(get("https://api.github.com/repos/SagerNet/sing-box/releases?per_page=80"))
+          stable = [r for r in rels if not r["prerelease"] and not r["draft"]]
+          pick = None
+          for pref in ("v1.13.", ""):
+              for r in stable:
+                  if not r["tag_name"].startswith(pref):
+                      continue
+                  for a in r["assets"]:
+                      n = a["name"]
+                      if n.endswith("windows-amd64.zip") and "legacy" not in n:
+                          pick = (r["tag_name"], a["browser_download_url"])
+                          break
+                  if pick:
+                      break
+              if pick:
+                  break
+          assert pick, "no sing-box windows-amd64 release found"
+          print("sing-box", pick[0])
+          extract(get(pick[1]))
+
+          # Xray (needed for XHTTP / mKCP)
+          x = json.loads(get("https://api.github.com/repos/XTLS/Xray-core/releases/latest"))
+          xa = next(a for a in x["assets"] if a["name"] == "Xray-windows-64.zip")
+          print("xray", x["tag_name"])
+          extract(get(xa["browser_download_url"]), want={"xray.exe", "geoip.dat", "geosite.dat"})
+
+          # wintun (TUN driver)
+          try:
+              extract(get("https://www.wintun.net/builds/wintun-0.14.1.zip"), want={"wintun.dll"})
+          except Exception as e:
+              print("::warning::wintun not downloaded:", e)
+          print(os.listdir("bin"))
+          assert os.path.exists("bin/sing-box.exe") and os.path.exists("bin/xray.exe")
+
+      - name: Build exe (asks for administrator rights)
+        run: pyinstaller --noconfirm --onefile --windowed --uac-admin --name Papion --icon assets/icon.ico --add-data "assets;assets" --add-data "bin;bin" main.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Papion-windows
+          path: dist/Papion.exe
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Papion.exe
